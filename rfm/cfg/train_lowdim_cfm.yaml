@@ -1,0 +1,184 @@
+# @package _global_
+defaults:
+  - _self_
+
+name: train_lowdim_cfm
+_target_: rfm.training.train_cfm_policy.TrainCFMWorkspace
+
+task_name: hand_state
+exp_name: "default"
+
+log_dir: logs/debug        # root for computed output_dir
+data_path: ???             # mandatory — run fails fast if not given
+force_restart: False       # ignore an existing latest.ckpt and start clean
+
+horizon: 16
+n_obs_steps: 1
+n_action_steps: 8
+n_latency_steps: 0
+past_action_visible: False
+keypoint_visible_rate: 1.0
+obs_as_local_cond: False
+obs_as_global_cond: True
+pred_action_steps_only: False
+
+
+# obs/action fields are named once in dataset.cfg_dataset.dataset_kwargs
+# (state_key / action_key). Dims below are placeholders only so the policy
+# block's ${obs_dim}/${action_dim} interpolations bind; the training code
+# overwrites them from the loaded dataset (sampler.state_dim / action_dim)
+# before the policy is instantiated.
+obs_dim: 0
+action_dim: 0
+policy:
+  _target_: rfm.policy.cfm_policy.CFMLowdimPolicy
+
+  model:
+    _target_: diffusion_policy.model.diffusion.conditional_unet1d.ConditionalUnet1D
+    input_dim: "${eval:  ${action_dim} if ${obs_as_local_cond} or
+      ${obs_as_global_cond} else ${obs_dim} +  ${action_dim}}"
+    local_cond_dim: "${eval: ${obs_dim} if ${obs_as_local_cond} else None}"
+    global_cond_dim: "${eval: ${obs_dim}*${n_obs_steps} if ${obs_as_global_cond} else None}"
+    diffusion_step_embed_dim: 256
+    down_dims: [ 256 ]
+    kernel_size: 5
+    n_groups: 8
+    cond_predict_scale: True
+  inference_function:
+    _target_: rfm.utils.inference_utils.RK2
+
+  noise_scheduler:
+    _target_: torchcfm.ConditionalFlowMatcher
+    sigma: 0.0
+
+  horizon: ${horizon}
+  obs_dim: ${obs_dim}
+  action_dim: ${action_dim}
+  n_action_steps: ${eval:'${n_action_steps}+${n_latency_steps}'}
+  n_obs_steps: ${n_obs_steps}
+  num_inference_steps: 5
+  obs_as_local_cond: ${obs_as_local_cond}
+  obs_as_global_cond: ${obs_as_global_cond}
+  pred_action_steps_only: ${pred_action_steps_only}
+  oa_step_convention: True
+
+
+
+dataset:
+  _target_: rfm.dataset.prefetch_dataset.build_dataset
+  _recursive_: False  # dataset_actor is instantiated inside build_dataset, not by hydra
+
+  cfg_dataset:
+    dataset_actor:
+      _target_: rfm.dataset.cfm_dataset.CFMDataset
+
+    prefetch_size: 10240
+    num_producers: 8
+    use_prefetch: False
+    dataset_kwargs:
+      data_path: ${data_path}
+      horizon: ${horizon}
+      max_data_horizon: 2000
+      pad_before: ${eval:'${n_obs_steps}-1'}
+      pad_after: ${eval:'${n_obs_steps}-1'}
+      action_key: "abs_ee"
+      visual_key: null
+      state_key:
+
+       [
+          "palm_ee_pose",
+          "arm_joint_pos", "hand_joint_pos",
+          "object_pose",
+
+        ]
+
+      state_kwargs:
+        # per-key noise (fraction of each dim's data range); a plain scalar is still accepted.
+        # KEYS MUST MATCH state_key ABOVE: a stale key is silently ignored (no noise on those dims).
+        noise_scale:
+          palm_ee_pose: 0.05
+          arm_joint_pos: 0.05
+          hand_joint_pos: 0.05
+          object_pose: 0.05
+      seed: ${training.seed}
+      val_ratio: 0.05
+      num_demo: 100000
+
+ema:
+  _target_: diffusion_policy.model.diffusion.ema_model.EMAModel
+  update_after_step: 0
+  inv_gamma: 1.0
+  power: 0.75
+  min_value: 0.0
+  max_value: 0.9999
+
+dataloader:
+  batch_size: 81920
+  num_workers: 16
+  shuffle: True
+  pin_memory: True
+  persistent_workers: False
+
+val_dataloader:
+  batch_size: 512
+  num_workers: 32
+  shuffle: False
+  pin_memory: True
+  persistent_workers: False
+
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 1e-4
+  betas: [ 0.95, 0.999 ]
+  eps: 1e-8
+  weight_decay: 1e-6
+
+training:
+  device: "cuda:0"
+  seed: 42
+  debug: False
+  resume: False
+  # optimization
+  lr_scheduler: cosine
+  lr_warmup_steps: 500
+  num_epochs: 1000
+  gradient_accumulate_every: 1
+  use_ema: True
+  # training loop control
+  # in epochs
+  rollout_every: 100
+  checkpoint_every: 100
+  val_every: 100
+  sample_every: 5
+  # steps per epoch
+  max_train_steps: null
+  max_val_steps: null
+  # misc
+  tqdm_interval_sec: 1.0
+
+logging:
+  project: rfm_cfm
+  resume: False
+  mode: online
+  name: lowdim_cfm
+  tags: [ "cfm", "unet", "state" ]
+  id: null
+  group: null
+
+checkpoint:
+  save_last_ckpt: True
+  save_last_snapshot: False
+
+multi_run:
+  run_dir: logs/
+  wandb_name_base: lowdim_cfm
+
+hydra:
+  job:
+    chdir: False          # keep cwd at the launch dir so relative paths keep working
+  output_subdir: null     # skip .hydra/ (multi-rank safe; we save output_dir/config.yaml ourselves)
+  run:
+    dir: logs/
+  sweep:
+    dir: logs/
+    subdir: ${name}
